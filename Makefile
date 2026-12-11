@@ -24,8 +24,8 @@ dl: $(DL_TARGET)
 $(DL_TARGET): $(DL_SRC)
 	$(CXX) $(CXXFLAGS) $(DL_INCLUDES) $(DL_SRC) -o $(DL_TARGET) $(DL_LDFLAGS)
 
-VL_INCLUDES := $(shell pkg-config --cflags opencv5)
-VL_LDFLAGS := $(shell pkg-config --libs opencv5)
+VL_INCLUDES := $(shell pkg-config --cflags opencv5) -I$(SDK_DIR)/sdk/include -I$(SDK_DIR)/sdk/src
+VL_LDFLAGS := $(shell pkg-config --libs opencv5) $(SDK_DIR)/output/Darwin/Release/libsl_lidar_sdk.a -lpthread
 
 VL_TARGET := build/visualiser
 VL_SRC := src/visualiser.cpp
