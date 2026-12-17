@@ -2,6 +2,7 @@
 #include <chrono>
 #include <csignal>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -12,16 +13,23 @@
 
 #include "../common/csv_log.hpp"
 #include "../common/types.hpp"
+#include "mpu6050.hpp"
 
 using namespace sl;
 namespace fs = std::filesystem;
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
 std::atomic<bool> keep_running{true};
 
 void sigint_handler(int) {
     keep_running = false;
+}
+
+long long elapsedMs(const Clock::time_point &start_time) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_time).count();
 }
 
 std::string findPort(ILidarDriver *drv, sl_u32 baudrate = slam::DEFAULT_BAUDRATE) {
@@ -85,35 +93,11 @@ bool connectLidar(ILidarDriver *drv, IChannel *&channel, sl_u32 baudrate, std::s
     return true;
 }
 
-} // namespace
-
-int main() {
-    sl_u32 baudrate = slam::DEFAULT_BAUDRATE;
-
-    fs::create_directories("./data");
-    slam::CsvLog log;
-    if (!log.open("./data/log.csv")) {
-        std::cerr << "Failed to open ./data/log.csv for writing.\n";
-        return 1;
-    }
-    log.writeHeaderIfNeeded();
-
-    signal(SIGINT, sigint_handler);
-
-    ILidarDriver *drv = *createLidarDriver();
-    if (!drv) {
-        std::cerr << "Failed to allocate LiDAR driver\n";
-        log.close();
-        return -1;
-    }
-
-    std::cout << "Starting Pi LiDAR logger... Press Ctrl+C to stop.\n";
-
+void lidarWorker(ILidarDriver *drv, sl_u32 baudrate, slam::CsvLog &log, const Clock::time_point &start_time) {
     IChannel *channel = nullptr;
     std::string port;
     size_t scan_id = 0;
     int consecutive_failures = 0;
-    auto start_time = std::chrono::steady_clock::now();
 
     while (keep_running) {
         if (!channel) {
@@ -135,11 +119,9 @@ int main() {
             consecutive_failures = 0;
             drv->ascendScanData(nodes, count);
 
-            auto now = std::chrono::steady_clock::now();
-            long long timestamp_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
-
+            long long timestamp_ms = elapsedMs(start_time);
             size_t logged_points = 0;
+
             for (size_t i = 0; i < count; i++) {
                 float angle_deg = nodes[i].angle_z_q14 * 90.0f / 16384.0f;
                 float dist_mm = nodes[i].dist_mm_q2 / 4.0f;
@@ -175,7 +157,88 @@ int main() {
         delete channel;
         channel = nullptr;
     }
+}
 
+void imuWorker(pi::Mpu6050 &imu, slam::CsvLog &log, const Clock::time_point &start_time) {
+    const auto period = std::chrono::milliseconds(5);
+    auto next_tick = Clock::now();
+    int consecutive_failures = 0;
+
+    while (keep_running) {
+        slam::ImuSample sample;
+        sample.timestamp_ms = elapsedMs(start_time);
+
+        if (imu.read(sample, sample.timestamp_ms)) {
+            log.writeImu(sample);
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures++;
+            if (consecutive_failures == 100) {
+                std::cerr << "IMU read failed; check /dev/i2c-1 and wiring\n";
+                consecutive_failures = 0;
+            }
+        }
+
+        next_tick += period;
+        const auto now = Clock::now();
+        if (next_tick <= now) {
+            next_tick = now + period;
+        }
+        std::this_thread::sleep_until(next_tick);
+    }
+}
+
+}
+
+int main() {
+    sl_u32 baudrate = slam::DEFAULT_BAUDRATE;
+
+    fs::create_directories("./data");
+    slam::CsvLog log;
+    if (!log.open("./data/log.csv")) {
+        std::cerr << "Failed to open ./data/log.csv for writing.\n";
+        return 1;
+    }
+    log.writeHeaderIfNeeded();
+
+    signal(SIGINT, sigint_handler);
+
+    ILidarDriver *drv = *createLidarDriver();
+    if (!drv) {
+        std::cerr << "Failed to allocate LiDAR driver\n";
+        log.close();
+        return -1;
+    }
+
+    pi::Mpu6050 imu;
+    if (!imu.open()) {
+        std::cerr << "Failed to open MPU-6050 on /dev/i2c-1 at 0x68\n";
+        delete drv;
+        log.close();
+        return 1;
+    }
+
+    std::cout << "Calibrating gyro Z bias... Keep the sensor still.\n";
+    if (!imu.calibrateGyroZBias()) {
+        std::cerr << "MPU-6050 gyro calibration failed\n";
+        imu.close();
+        delete drv;
+        log.close();
+        return 1;
+    }
+
+    auto start_time = Clock::now();
+    std::cout << "Starting Pi LiDAR + IMU logger... Press Ctrl+C to stop.\n";
+
+    std::thread lidar_thread(lidarWorker, drv, baudrate, std::ref(log), std::cref(start_time));
+    std::thread imu_thread(imuWorker, std::ref(imu), std::ref(log), std::cref(start_time));
+
+    if (lidar_thread.joinable())
+        lidar_thread.join();
+    if (imu_thread.joinable())
+        imu_thread.join();
+
+    imu.close();
     log.close();
     delete drv;
     return 0;
