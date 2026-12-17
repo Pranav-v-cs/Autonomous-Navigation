@@ -2,373 +2,189 @@
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 
-#include <atomic>
-#include <chrono>
+#include <algorithm>
 #include <cmath>
-#include <csignal>
 #include <filesystem>
 #include <iostream>
-#include <mutex>
 #include <string>
-#include <thread>
-#include <unordered_map>
 #include <vector>
 
-#include "sl_lidar.h"
-#include "sl_lidar_driver.h"
-
-#include "../common/csv_log.hpp"
 #include "../common/types.hpp"
+#include "csv_replay.hpp"
+#include "slam_engine.hpp"
 
-using namespace sl;
 namespace fs = std::filesystem;
 
 namespace {
 
-std::atomic<bool> keep_running{true};
-std::atomic<bool> write_csv{false};
+constexpr int WIN_SIZE = 1000;
+constexpr float VIEW_RADIUS_M = 8.0f;
+constexpr float PIXELS_PER_METER = (static_cast<float>(WIN_SIZE) * 0.42f) / VIEW_RADIUS_M;
+constexpr int FPS = 20;
 
-constexpr int WIN_HEIGHT = 1000;
-constexpr int WIN_WIDTH = 1000;
-constexpr int LIDAR_RADIUS = 400;
-constexpr float PIXELS_PER_METER = static_cast<float>(LIDAR_RADIUS) / slam::MAX_DIST_M;
-
-struct SharedState {
-    std::mutex mtx;
-    std::vector<slam::LidarPoint> latest_scan;
-    size_t total_scans = 0;
-    bool has_new_data = false;
-    bool is_connected = false;
-    std::string status_msg = "Searching for LiDAR...";
-};
-
-void sigint_handler(int) {
-    keep_running = false;
+cv::Point worldToPixel(float x, float y, float robot_x, float robot_y) {
+    const int cx = WIN_SIZE / 2;
+    const int cy = WIN_SIZE / 2;
+    const int px = cx + static_cast<int>((y - robot_y) * PIXELS_PER_METER);
+    const int py = cy - static_cast<int>((x - robot_x) * PIXELS_PER_METER);
+    return cv::Point(px, py);
 }
 
-std::string findPort(ILidarDriver *drv, sl_u32 baudrate = slam::DEFAULT_BAUDRATE) {
-    std::vector<std::string> candidates;
+void drawGrid(cv::Mat &canvas, float robot_x, float robot_y) {
+    const int min_m = static_cast<int>(std::floor(std::min(robot_x, robot_y) - VIEW_RADIUS_M - 1.0f));
+    const int max_m = static_cast<int>(std::ceil(std::max(robot_x, robot_y) + VIEW_RADIUS_M + 1.0f));
 
-    for (const auto &entry : fs::directory_iterator("/dev")) {
-        std::string path = entry.path().string();
-        if (path.find("ttyUSB") != std::string::npos ||
-            path.find("cu.usbserial") != std::string::npos ||
-            path.find("cu.SLAB_USBtoUART") != std::string::npos) {
-            candidates.push_back(path);
-        }
-    }
+    for (int m = min_m; m <= max_m; m++) {
+        cv::Point a = worldToPixel(static_cast<float>(m), robot_y - VIEW_RADIUS_M - 1.0f, robot_x, robot_y);
+        cv::Point b = worldToPixel(static_cast<float>(m), robot_y + VIEW_RADIUS_M + 1.0f, robot_x, robot_y);
+        cv::line(canvas, cv::Point(a.x, 0), cv::Point(b.x, WIN_SIZE), cv::Scalar(45, 45, 45), 1);
 
-    for (const auto &port : candidates) {
-        auto channel = createSerialPortChannel(port.c_str(), baudrate);
-        if (!channel)
-            continue;
-
-        if (SL_IS_OK(drv->connect(*channel))) {
-            sl_lidar_response_device_info_t devInfo;
-            if (SL_IS_OK(drv->getDeviceInfo(devInfo))) {
-                drv->disconnect();
-                delete *channel;
-                return port;
-            }
-            drv->disconnect();
-        }
-        delete *channel;
-    }
-
-    return "";
-}
-
-bool connectLidar(ILidarDriver *drv, IChannel *&channel, sl_u32 baudrate, std::string &connected_port) {
-    std::string port = findPort(drv, baudrate);
-    if (port.empty())
-        return false;
-
-    auto ch_res = createSerialPortChannel(port.c_str(), baudrate);
-    if (!ch_res)
-        return false;
-
-    channel = *ch_res;
-    if (SL_IS_FAIL(drv->connect(channel))) {
-        delete channel;
-        channel = nullptr;
-        return false;
-    }
-
-    drv->setMotorSpeed();
-    if (SL_IS_FAIL(drv->startScan(0, 1))) {
-        drv->setMotorSpeed(0);
-        drv->disconnect();
-        delete channel;
-        channel = nullptr;
-        return false;
-    }
-
-    connected_port = port;
-    return true;
-}
-
-struct CellKey {
-    int gx;
-    int gy;
-    bool operator==(const CellKey &other) const {
-        return gx == other.gx && gy == other.gy;
-    }
-};
-
-struct CellHash {
-    std::size_t operator()(const CellKey &k) const noexcept {
-        return (static_cast<std::size_t>(static_cast<std::uint32_t>(k.gx)) << 32) |
-               static_cast<std::uint32_t>(k.gy);
-    }
-};
-
-struct VoxelAcc {
-    float sum_x = 0.0f;
-    float sum_y = 0.0f;
-    int count = 0;
-    const slam::LidarPoint *rep = nullptr;
-};
-
-void voxelDownSample(std::vector<slam::LidarPoint> &scan) {
-    if (scan.empty()) return;
-
-    std::unordered_map<CellKey, VoxelAcc, CellHash> downsample_map;
-    downsample_map.reserve(scan.size());
-
-    for (const slam::LidarPoint &pt : scan) {
-        CellKey key{
-            static_cast<int>(std::floor(pt.x / slam::VOXEL_CELL_SIZE)),
-            static_cast<int>(std::floor(pt.y / slam::VOXEL_CELL_SIZE))};
-        auto &acc = downsample_map[key];
-        if (acc.count == 0) acc.rep = &pt;
-        acc.sum_x += pt.x;
-        acc.sum_y += pt.y;
-        acc.count += 1;
-    }
-
-    std::vector<slam::LidarPoint> out;
-    out.reserve(downsample_map.size());
-
-    for (const auto &entry : downsample_map) {
-        const auto &acc = entry.second;
-        slam::LidarPoint p = *acc.rep;
-        p.x = acc.sum_x / static_cast<float>(acc.count);
-        p.y = acc.sum_y / static_cast<float>(acc.count);
-        out.push_back(p);
-    }
-
-    scan = std::move(out);
-}
-
-void lidarWorker(ILidarDriver *drv, sl_u32 baudrate, SharedState &shared, slam::CsvLog &log) {
-    IChannel *channel = nullptr;
-    std::string port;
-    size_t scan_id = 0;
-    int consecutive_failures = 0;
-    auto start_time = std::chrono::steady_clock::now();
-
-    while (keep_running) {
-        if (!channel) {
-            {
-                std::lock_guard<std::mutex> lock(shared.mtx);
-                shared.is_connected = false;
-                shared.status_msg = "DISCONNECTED - Searching /dev...";
-            }
-
-            if (connectLidar(drv, channel, baudrate, port)) {
-                consecutive_failures = 0;
-                std::lock_guard<std::mutex> lock(shared.mtx);
-                shared.is_connected = true;
-                shared.status_msg = "Connected (" + port + ")";
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                continue;
-            }
-        }
-
-        sl_lidar_response_measurement_node_hq_t nodes[8192];
-        size_t count = sizeof(nodes) / sizeof(nodes[0]);
-        sl_result output = drv->grabScanDataHq(nodes, count);
-
-        if (SL_IS_OK(output)) {
-            consecutive_failures = 0;
-            drv->ascendScanData(nodes, count);
-
-            auto now = std::chrono::steady_clock::now();
-            long long timestamp_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
-
-            std::vector<slam::LidarPoint> local_scan;
-            local_scan.reserve(count);
-
-            for (size_t i = 0; i < count; i++) {
-                float angle_deg = nodes[i].angle_z_q14 * 90.0f / 16384.0f;
-                float dist_mm = nodes[i].dist_mm_q2 / 4.0f;
-                int quality = nodes[i].quality >> SL_LIDAR_RESP_MEASUREMENT_QUALITY_SHIFT;
-                float dist_m = dist_mm / 1000.0f;
-
-                if (quality > 0 && slam::passRangeAndSector(dist_m, angle_deg)) {
-                    float angle_rad = slam::degToRad(angle_deg);
-                    slam::LidarPoint pt(scan_id, timestamp_ms, angle_rad, dist_m, quality);
-                    local_scan.push_back(pt);
-
-                    if (write_csv.load()) {
-                        log.writeLidar(pt);
-                    }
-                }
-            }
-
-            voxelDownSample(local_scan);
-            scan_id++;
-
-            {
-                std::lock_guard<std::mutex> lock(shared.mtx);
-                shared.latest_scan = std::move(local_scan);
-                shared.total_scans = scan_id;
-                shared.has_new_data = true;
-            }
-        } else {
-            consecutive_failures++;
-            if (consecutive_failures >= 3) {
-                drv->disconnect();
-                delete channel;
-                channel = nullptr;
-            }
-        }
-    }
-
-    if (channel) {
-        drv->stop();
-        drv->setMotorSpeed(0);
-        drv->disconnect();
-        delete channel;
-        channel = nullptr;
+        cv::Point c = worldToPixel(robot_x - VIEW_RADIUS_M - 1.0f, static_cast<float>(m), robot_x, robot_y);
+        cv::Point d = worldToPixel(robot_x + VIEW_RADIUS_M + 1.0f, static_cast<float>(m), robot_x, robot_y);
+        cv::line(canvas, cv::Point(0, c.y), cv::Point(WIN_SIZE, d.y), cv::Scalar(45, 45, 45), 1);
     }
 }
 
-void renderScan(cv::Mat &canvas, const std::vector<slam::LidarPoint> &scan, size_t scan_idx, size_t total_scans, bool is_live) {
-    canvas.setTo(cv::Scalar(30, 30, 30));
-
-    const int cx = WIN_WIDTH / 2;
-    const int cy = WIN_HEIGHT / 2;
-
-    for (int m = 1; m <= static_cast<int>(slam::MAX_DIST_M); ++m) {
-        int r = static_cast<int>(static_cast<float>(m) * PIXELS_PER_METER);
-        cv::circle(canvas, cv::Point(cx, cy), r, cv::Scalar(55, 55, 55), 1);
-    }
-    cv::circle(canvas, cv::Point(cx, cy), 5, cv::Scalar(0, 0, 255), -1);
-
-    for (const auto &pt : scan) {
-        if (pt.dist_m <= 0.0f)
-            continue;
-
-        int px = cx + static_cast<int>(pt.y * PIXELS_PER_METER);
-        int py = cy - static_cast<int>(pt.x * PIXELS_PER_METER);
-
-        if (px >= 0 && px < WIN_WIDTH && py >= 0 && py < WIN_HEIGHT) {
-            cv::circle(canvas, cv::Point(px, py), 2, cv::Scalar(0, 255, 0), -1);
+void drawPoints(cv::Mat &canvas, const std::vector<slam::LidarPoint> &points,
+                float robot_x, float robot_y, const cv::Scalar &color, int radius) {
+    for (const auto &pt : points) {
+        const cv::Point p = worldToPixel(pt.x, pt.y, robot_x, robot_y);
+        if (p.x >= 0 && p.x < WIN_SIZE && p.y >= 0 && p.y < WIN_SIZE) {
+            cv::circle(canvas, p, radius, color, -1);
         }
     }
+}
 
-    std::string mode = is_live ? " [LIVE]" : " [PAUSED]";
-    std::string hud = "Scan: " + std::to_string(scan_idx + 1) + " / " + std::to_string(total_scans) +
-                      "  (ID: " + (scan.empty() ? "N/A" : std::to_string(scan[0].scan_id)) + ")" +
-                      "  | Points: " + std::to_string(scan.size()) + " | Mode: " + mode;
-    cv::putText(canvas, hud, cv::Point(20, 35), cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(220, 220, 220), 2);
-    cv::putText(canvas, "[D/Space] Next   [A] Prev   [Q/Esc] Quit  [O] Rec", cv::Point(20, WIN_HEIGHT - 20),
-                cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(160, 160, 160), 1);
+void drawTrajectory(cv::Mat &canvas, const std::vector<mac::Pose2D> &trajectory,
+                    float robot_x, float robot_y) {
+    if (trajectory.size() < 2) return;
+    for (std::size_t i = 1; i < trajectory.size(); i++) {
+        cv::line(canvas,
+                 worldToPixel(trajectory[i - 1].x, trajectory[i - 1].y, robot_x, robot_y),
+                 worldToPixel(trajectory[i].x, trajectory[i].y, robot_x, robot_y),
+                 cv::Scalar(0, 200, 255), 2);
+    }
+}
+
+void drawRobot(cv::Mat &canvas, const mac::Pose2D &pose, float robot_x, float robot_y) {
+    const cv::Point center = worldToPixel(pose.x, pose.y, robot_x, robot_y);
+    cv::circle(canvas, center, 6, cv::Scalar(0, 0, 255), -1);
+
+    const float heading_x = pose.x + 0.4f * std::cos(pose.theta);
+    const float heading_y = pose.y + 0.4f * std::sin(pose.theta);
+    cv::arrowedLine(canvas, center, worldToPixel(heading_x, heading_y, robot_x, robot_y),
+                    cv::Scalar(0, 0, 255), 2, cv::LINE_AA, 0, 0.25);
+}
+
+void render(cv::Mat &canvas, const mac::ReplayData &data, std::size_t frame_idx,
+            const mac::SlamEngine &engine, bool paused) {
+    canvas.setTo(cv::Scalar(20, 20, 20));
+    const auto &st = engine.state();
+
+    drawGrid(canvas, st.pose.x, st.pose.y);
+    drawPoints(canvas, st.submap, st.pose.x, st.pose.y, cv::Scalar(90, 90, 90), 1);
+    drawPoints(canvas, st.current_scan_world, st.pose.x, st.pose.y, cv::Scalar(0, 255, 0), 2);
+    drawTrajectory(canvas, st.trajectory, st.pose.x, st.pose.y);
+    drawRobot(canvas, st.pose, st.pose.x, st.pose.y);
+
+    const std::string mode = mac::SlamEngine::modeName(engine.config().mode);
+    const std::string status = paused ? "PAUSED" : "PLAYING";
+    const std::string line1 = "SLAM Replay [" + status + "]  mode=" + mode +
+                              "  frame=" + std::to_string(frame_idx + 1) + "/" + std::to_string(data.frames.size());
+    const std::string line2 = "pose x=" + std::to_string(st.pose.x) +
+                              " y=" + std::to_string(st.pose.y) +
+                              " th=" + std::to_string(st.pose.theta);
+    const std::string line3 = "icp rmse=" + std::to_string(st.last_icp.rmse) +
+                              " corr=" + std::to_string(st.last_icp.correspondences) +
+                              " iters=" + std::to_string(st.last_icp.iterations) +
+                              " imu=" + std::to_string(data.imu_count);
+
+    cv::putText(canvas, line1, cv::Point(20, 30), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(230, 230, 230), 2);
+    cv::putText(canvas, line2, cv::Point(20, 58), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(220, 220, 220), 1);
+    cv::putText(canvas, line3, cv::Point(20, 82), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(220, 220, 220), 1);
+    cv::putText(canvas, "[Space] Pause  [N] Step  [R] Reset  [M] Mode  [Q/Esc] Quit",
+                cv::Point(20, WIN_SIZE - 20), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(170, 170, 170), 1);
+}
+
+void rebuildToFrame(const mac::ReplayData &data, std::size_t frame_idx, mac::SlamEngine &engine) {
+    engine.reset();
+    for (std::size_t i = 0; i <= frame_idx && i < data.frames.size(); i++) {
+        engine.processScan(data.frames[i].scan);
+    }
 }
 
 } // namespace
 
 int main() {
-    sl_u32 baudrate = slam::DEFAULT_BAUDRATE;
-
-    fs::create_directories("./data");
-    slam::CsvLog log;
-    if (!log.open("./data/log.csv")) {
-        std::cerr << "Failed to open file for writing.\n";
+    const std::string csv_path = "./data/log.csv";
+    if (!fs::exists(csv_path)) {
+        std::cerr << "Replay CSV not found: " << csv_path << "\n";
         return 1;
     }
 
-    signal(SIGINT, sigint_handler);
-
-    ILidarDriver *drv = *createLidarDriver();
-    if (!drv) {
-        std::cerr << "Failed to allocate LiDAR driver\n";
-        log.close();
-        return -1;
+    mac::ReplayData data;
+    try {
+        data = mac::loadReplayCsv(csv_path);
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << "\n";
+        return 1;
     }
 
-    std::cout << "Starting visualiser... Press Q/Esc (or Ctrl+C) to stop, O to toggle CSV recording.\n";
+    if (data.frames.empty()) {
+        std::cerr << "No LiDAR scans found in " << csv_path << "\n";
+        return 1;
+    }
 
-    SharedState shared;
-    std::thread worker(lidarWorker, drv, baudrate, std::ref(shared), std::ref(log));
+    std::cout << "Loaded " << data.frames.size() << " scans, " << data.imu_count << " IMU samples from " << csv_path << "\n";
 
-    std::vector<std::vector<slam::LidarPoint>> scan_history;
-    cv::Mat canvas(WIN_HEIGHT, WIN_WIDTH, CV_8UC3);
-    size_t current_idx = 0;
-    bool follow_live = true;
+    mac::SlamEngine engine;
+    cv::Mat canvas(WIN_SIZE, WIN_SIZE, CV_8UC3);
 
-    while (keep_running) {
-        std::string status_text;
-        bool connected = false;
+    std::size_t frame_idx = 0;
+    bool paused = false;
+    bool need_rebuild = true;
 
-        {
-            std::lock_guard<std::mutex> lock(shared.mtx);
-            if (shared.has_new_data) {
-                scan_history.push_back(std::move(shared.latest_scan));
-                shared.has_new_data = false;
-            }
-            status_text = shared.status_msg;
-            connected = shared.is_connected;
+    while (true) {
+        if (need_rebuild) {
+            rebuildToFrame(data, frame_idx, engine);
+            need_rebuild = false;
         }
 
-        if (!scan_history.empty()) {
-            if (follow_live) {
-                current_idx = scan_history.size() - 1;
-            }
-            renderScan(canvas, scan_history[current_idx], current_idx, scan_history.size(), follow_live);
-        } else {
-            canvas.setTo(cv::Scalar(30, 30, 30));
-        }
+        render(canvas, data, frame_idx, engine, paused);
+        cv::imshow("2D LiDAR SLAM", canvas);
 
-        cv::Scalar status_color = connected ? cv::Scalar(0, 255, 180) : cv::Scalar(0, 80, 255);
-        std::string rec_badge = write_csv.load() ? "  [REC: ON]" : "  [REC: OFF]";
-        cv::putText(canvas, status_text + rec_badge, cv::Point(20, 70),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.6, status_color, 2);
+        const int delay = paused ? 30 : std::max(1, 1000 / FPS);
+        const int key = cv::waitKey(delay);
 
-        cv::imshow("LiDAR Visualisation", canvas);
-
-        int key = cv::waitKey(15);
         if (key == 'q' || key == 'Q' || key == 27) {
-            keep_running = false;
             break;
-        } else if (key == 'l' || key == 'L') {
-            follow_live = true;
-        } else if (key == 'a' || key == 'A') {
-            follow_live = false;
-            if (current_idx > 0)
-                current_idx--;
-        } else if (key == 'd' || key == 'D' || key == ' ') {
-            follow_live = false;
-            if (current_idx + 1 < scan_history.size())
-                current_idx++;
-        } else if (key == 'o' || key == 'O') {
-            bool next_state = !write_csv.load();
-            if (next_state) {
-                log.writeHeaderIfNeeded();
+        } else if (key == ' ') {
+            paused = !paused;
+        } else if (key == 'n' || key == 'N') {
+            paused = true;
+            if (frame_idx + 1 < data.frames.size()) {
+                frame_idx++;
+                need_rebuild = true;
             }
-            write_csv.store(next_state);
+        } else if (key == 'r' || key == 'R') {
+            frame_idx = 0;
+            need_rebuild = true;
+        } else if (key == 'm' || key == 'M') {
+            if (engine.config().mode == mac::IcpMode::ScanToSubmap) {
+                engine.setMode(mac::IcpMode::ScanToScan);
+            } else {
+                engine.setMode(mac::IcpMode::ScanToSubmap);
+            }
+            need_rebuild = true;
+        } else if (!paused) {
+            if (frame_idx + 1 < data.frames.size()) {
+                frame_idx++;
+                need_rebuild = true;
+            } else {
+                paused = true;
+            }
         }
     }
-
-    if (worker.joinable()) {
-        worker.join();
-    }
-
-    delete drv;
-    log.close();
 
     return 0;
 }
