@@ -12,6 +12,7 @@
 
 #include "../common/types.hpp"
 #include "../common/udp_packet.hpp"
+#include "occupancy_grid.hpp"
 #include "slam_engine.hpp"
 #include "udp_receiver.hpp"
 
@@ -27,21 +28,6 @@ cv::Point worldToPixel(float x, float y, float robot_x, float robot_y) {
     const int px = cx + static_cast<int>((y - robot_y) * PIXELS_PER_METER);
     const int py = cy - static_cast<int>((x - robot_x) * PIXELS_PER_METER);
     return cv::Point(px, py);
-}
-
-void drawGrid(cv::Mat &canvas, float robot_x, float robot_y) {
-    const int min_m = static_cast<int>(std::floor(std::min(robot_x, robot_y) - VIEW_RADIUS_M - 1.0f));
-    const int max_m = static_cast<int>(std::ceil(std::max(robot_x, robot_y) + VIEW_RADIUS_M + 1.0f));
-
-    for (int m = min_m; m <= max_m; m++) {
-        cv::Point a = worldToPixel(static_cast<float>(m), robot_y - VIEW_RADIUS_M - 1.0f, robot_x, robot_y);
-        cv::Point b = worldToPixel(static_cast<float>(m), robot_y + VIEW_RADIUS_M + 1.0f, robot_x, robot_y);
-        cv::line(canvas, cv::Point(a.x, 0), cv::Point(b.x, WIN_SIZE), cv::Scalar(45, 45, 45), 1);
-
-        cv::Point c = worldToPixel(robot_x - VIEW_RADIUS_M - 1.0f, static_cast<float>(m), robot_x, robot_y);
-        cv::Point d = worldToPixel(robot_x + VIEW_RADIUS_M + 1.0f, static_cast<float>(m), robot_x, robot_y);
-        cv::line(canvas, cv::Point(0, c.y), cv::Point(WIN_SIZE, d.y), cv::Scalar(45, 45, 45), 1);
-    }
 }
 
 void drawPoints(cv::Mat &canvas, const std::vector<slam::LidarPoint> &points,
@@ -75,14 +61,35 @@ void drawRobot(cv::Mat &canvas, const mac::Pose2D &pose, float robot_x, float ro
                     cv::Scalar(0, 0, 255), 2, cv::LINE_AA, 0, 0.25);
 }
 
-void render(cv::Mat &canvas, const mac::SlamEngine &engine,
+void drawOccupancy(cv::Mat &canvas, const mac::OccupancyGrid &grid, float robot_x, float robot_y) {
+    const int half = WIN_SIZE / 2;
+    for (int py = 0; py < WIN_SIZE; py += 2) {
+        for (int px = 0; px < WIN_SIZE; px += 2) {
+            const float wx = robot_x + static_cast<float>(half - py) / PIXELS_PER_METER;
+            const float wy = robot_y + static_cast<float>(px - half) / PIXELS_PER_METER;
+            mac::GridCell cell;
+            if (!grid.worldToCell(wx, wy, cell)) {
+                continue;
+            }
+            const float l = grid.logOdds(cell.x, cell.y);
+            cv::Vec3b color(90, 90, 90);
+            if (l > 0.2f) {
+                color = cv::Vec3b(230, 230, 230);
+            } else if (l < -0.2f) {
+                color = cv::Vec3b(35, 35, 35);
+            }
+            cv::rectangle(canvas, cv::Rect(px, py, 2, 2), cv::Scalar(color[0], color[1], color[2]), cv::FILLED);
+        }
+    }
+}
+
+void render(cv::Mat &canvas, const mac::SlamEngine &engine, const mac::OccupancyGrid &grid,
             std::size_t imu_count, std::size_t lidar_points, bool paused) {
     canvas.setTo(cv::Scalar(20, 20, 20));
     const auto &st = engine.state();
 
-    drawGrid(canvas, st.pose.x, st.pose.y);
-    drawPoints(canvas, st.submap, st.pose.x, st.pose.y, cv::Scalar(90, 90, 90), 1);
-    drawPoints(canvas, st.current_scan_world, st.pose.x, st.pose.y, cv::Scalar(0, 255, 0), 2);
+    drawOccupancy(canvas, grid, st.pose.x, st.pose.y);
+    drawPoints(canvas, st.current_scan_world, st.pose.x, st.pose.y, cv::Scalar(0, 255, 0), 1);
     drawTrajectory(canvas, st.trajectory, st.pose.x, st.pose.y);
     drawRobot(canvas, st.pose, st.pose.x, st.pose.y);
 
@@ -116,6 +123,7 @@ int main() {
     std::cout << "Listening for UDP sensor packets on 0.0.0.0:" << port << "\n";
 
     mac::SlamEngine engine;
+    mac::OccupancyGrid grid;
     cv::Mat canvas(WIN_SIZE, WIN_SIZE, CV_8UC3);
 
     bool paused = false;
@@ -157,6 +165,7 @@ int main() {
 
                     if (p.scan_id != current_scan_id && !current_scan.points.empty()) {
                         engine.processScan(current_scan);
+                        grid.update(engine.state().pose, engine.state().current_scan_world);
                         current_scan = slam::ScanRecord{};
                         current_scan.scan_id = p.scan_id;
                         current_scan.timestamp_ms = static_cast<long long>(p.timestamp_ms);
@@ -178,12 +187,13 @@ int main() {
             const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_lidar_packet).count();
             if (idle_ms > 250) {
                 engine.processScan(current_scan);
+                grid.update(engine.state().pose, engine.state().current_scan_world);
                 current_scan = slam::ScanRecord{};
                 has_scan = false;
             }
         }
 
-        render(canvas, engine, imu_count, lidar_points, paused);
+        render(canvas, engine, grid, imu_count, lidar_points, paused);
         cv::imshow("2D LiDAR SLAM", canvas);
 
         const int key = cv::waitKey(15);
@@ -193,6 +203,7 @@ int main() {
             paused = !paused;
         } else if (key == 'r' || key == 'R') {
             engine.reset();
+            grid.reset();
             imu_count = 0;
             lidar_points = 0;
             has_scan = false;
