@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -13,7 +14,9 @@
 
 #include "../common/csv_log.hpp"
 #include "../common/types.hpp"
+#include "../common/udp_packet.hpp"
 #include "mpu6050.hpp"
+#include "udp_sender.hpp"
 
 using namespace sl;
 namespace fs = std::filesystem;
@@ -93,7 +96,7 @@ bool connectLidar(ILidarDriver *drv, IChannel *&channel, sl_u32 baudrate, std::s
     return true;
 }
 
-void lidarWorker(ILidarDriver *drv, sl_u32 baudrate, slam::CsvLog &log, const Clock::time_point &start_time) {
+void lidarWorker(ILidarDriver *drv, sl_u32 baudrate, slam::CsvLog &log, pi::UdpSender &udp, const Clock::time_point &start_time) {
     IChannel *channel = nullptr;
     std::string port;
     size_t scan_id = 0;
@@ -121,6 +124,7 @@ void lidarWorker(ILidarDriver *drv, sl_u32 baudrate, slam::CsvLog &log, const Cl
 
             long long timestamp_ms = elapsedMs(start_time);
             size_t logged_points = 0;
+            static std::uint32_t udp_seq = 0;
 
             for (size_t i = 0; i < count; i++) {
                 float angle_deg = nodes[i].angle_z_q14 * 90.0f / 16384.0f;
@@ -132,6 +136,13 @@ void lidarWorker(ILidarDriver *drv, sl_u32 baudrate, slam::CsvLog &log, const Cl
                     float angle_rad = slam::degToRad(angle_deg);
                     slam::LidarPoint pt(scan_id, timestamp_ms, angle_rad, dist_m, quality);
                     log.writeLidar(pt);
+                    udp.send(slam::makeLidarPacket(
+                        udp_seq++,
+                        static_cast<std::uint64_t>(timestamp_ms),
+                        static_cast<std::uint32_t>(scan_id),
+                        angle_rad,
+                        dist_m,
+                        static_cast<std::uint16_t>(quality)));
                     logged_points++;
                 }
             }
@@ -159,10 +170,11 @@ void lidarWorker(ILidarDriver *drv, sl_u32 baudrate, slam::CsvLog &log, const Cl
     }
 }
 
-void imuWorker(pi::Mpu6050 &imu, slam::CsvLog &log, const Clock::time_point &start_time) {
+void imuWorker(pi::Mpu6050 &imu, slam::CsvLog &log, pi::UdpSender &udp, const Clock::time_point &start_time) {
     const auto period = std::chrono::milliseconds(5);
     auto next_tick = Clock::now();
     int consecutive_failures = 0;
+    std::uint32_t udp_seq = 0;
 
     while (keep_running) {
         slam::ImuSample sample;
@@ -170,6 +182,11 @@ void imuWorker(pi::Mpu6050 &imu, slam::CsvLog &log, const Clock::time_point &sta
 
         if (imu.read(sample, sample.timestamp_ms)) {
             log.writeImu(sample);
+            udp.send(slam::makeImuPacket(
+                udp_seq++,
+                static_cast<std::uint64_t>(sample.timestamp_ms),
+                sample.ax_g, sample.ay_g, sample.az_g,
+                sample.gx_dps, sample.gy_dps, sample.gz_dps, sample.temp_c));
             consecutive_failures = 0;
         } else {
             consecutive_failures++;
@@ -192,6 +209,8 @@ void imuWorker(pi::Mpu6050 &imu, slam::CsvLog &log, const Clock::time_point &sta
 
 int main() {
     sl_u32 baudrate = slam::DEFAULT_BAUDRATE;
+    const std::string udp_host = "192.168.1.100"; // replace with Mac IP from ifconfig
+    const std::uint16_t udp_port = slam::UDP_DEFAULT_PORT;
 
     fs::create_directories("./data");
     slam::CsvLog log;
@@ -200,6 +219,14 @@ int main() {
         return 1;
     }
     log.writeHeaderIfNeeded();
+
+    pi::UdpSender udp;
+    if (!udp.open(udp_host, udp_port)) {
+        std::cerr << "Failed to open UDP sender for " << udp_host << ":" << udp_port << "\n";
+        log.close();
+        return 1;
+    }
+    std::cout << "Streaming UDP to " << udp_host << ":" << udp_port << "\n";
 
     signal(SIGINT, sigint_handler);
 
@@ -214,6 +241,7 @@ int main() {
     if (!imu.open()) {
         std::cerr << "Failed to open MPU-6050 on /dev/i2c-1 at 0x68\n";
         delete drv;
+        udp.close();
         log.close();
         return 1;
     }
@@ -223,15 +251,16 @@ int main() {
         std::cerr << "MPU-6050 gyro calibration failed\n";
         imu.close();
         delete drv;
+        udp.close();
         log.close();
         return 1;
     }
 
     auto start_time = Clock::now();
-    std::cout << "Starting Pi LiDAR + IMU logger... Press Ctrl+C to stop.\n";
+    std::cout << "Starting Pi LiDAR + IMU logger + UDP stream... Press Ctrl+C to stop.\n";
 
-    std::thread lidar_thread(lidarWorker, drv, baudrate, std::ref(log), std::cref(start_time));
-    std::thread imu_thread(imuWorker, std::ref(imu), std::ref(log), std::cref(start_time));
+    std::thread lidar_thread(lidarWorker, drv, baudrate, std::ref(log), std::ref(udp), std::cref(start_time));
+    std::thread imu_thread(imuWorker, std::ref(imu), std::ref(log), std::ref(udp), std::cref(start_time));
 
     if (lidar_thread.joinable())
         lidar_thread.join();
@@ -239,6 +268,7 @@ int main() {
         imu_thread.join();
 
     imu.close();
+    udp.close();
     log.close();
     delete drv;
     return 0;

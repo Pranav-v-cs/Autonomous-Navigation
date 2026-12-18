@@ -3,24 +3,23 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
-#include <filesystem>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "../common/types.hpp"
-#include "csv_replay.hpp"
+#include "../common/udp_packet.hpp"
 #include "slam_engine.hpp"
-
-namespace fs = std::filesystem;
+#include "udp_receiver.hpp"
 
 namespace {
 
 constexpr int WIN_SIZE = 1000;
 constexpr float VIEW_RADIUS_M = 8.0f;
 constexpr float PIXELS_PER_METER = (static_cast<float>(WIN_SIZE) * 0.42f) / VIEW_RADIUS_M;
-constexpr int FPS = 20;
 
 cv::Point worldToPixel(float x, float y, float robot_x, float robot_y) {
     const int cx = WIN_SIZE / 2;
@@ -76,8 +75,8 @@ void drawRobot(cv::Mat &canvas, const mac::Pose2D &pose, float robot_x, float ro
                     cv::Scalar(0, 0, 255), 2, cv::LINE_AA, 0, 0.25);
 }
 
-void render(cv::Mat &canvas, const mac::ReplayData &data, std::size_t frame_idx,
-            const mac::SlamEngine &engine, bool paused) {
+void render(cv::Mat &canvas, const mac::SlamEngine &engine,
+            std::size_t imu_count, std::size_t lidar_points, bool paused) {
     canvas.setTo(cv::Scalar(20, 20, 20));
     const auto &st = engine.state();
 
@@ -88,103 +87,125 @@ void render(cv::Mat &canvas, const mac::ReplayData &data, std::size_t frame_idx,
     drawRobot(canvas, st.pose, st.pose.x, st.pose.y);
 
     const std::string mode = mac::SlamEngine::modeName(engine.config().mode);
-    const std::string status = paused ? "PAUSED" : "PLAYING";
-    const std::string line1 = "SLAM Replay [" + status + "]  mode=" + mode +
-                              "  frame=" + std::to_string(frame_idx + 1) + "/" + std::to_string(data.frames.size());
+    const std::string status = paused ? "PAUSED" : "LIVE UDP";
+    const std::string line1 = "SLAM [" + status + "]  mode=" + mode +
+                              "  scans=" + std::to_string(st.processed_scans);
     const std::string line2 = "pose x=" + std::to_string(st.pose.x) +
                               " y=" + std::to_string(st.pose.y) +
                               " th=" + std::to_string(st.pose.theta);
     const std::string line3 = "icp rmse=" + std::to_string(st.last_icp.rmse) +
                               " corr=" + std::to_string(st.last_icp.correspondences) +
                               " iters=" + std::to_string(st.last_icp.iterations) +
-                              " imu=" + std::to_string(data.imu_count);
+                              " imu=" + std::to_string(imu_count) +
+                              " pts=" + std::to_string(lidar_points);
 
     cv::putText(canvas, line1, cv::Point(20, 30), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(230, 230, 230), 2);
     cv::putText(canvas, line2, cv::Point(20, 58), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(220, 220, 220), 1);
     cv::putText(canvas, line3, cv::Point(20, 82), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(220, 220, 220), 1);
-    cv::putText(canvas, "[Space] Pause  [N] Step  [R] Reset  [M] Mode  [Q/Esc] Quit",
+    cv::putText(canvas, "[Space] Pause  [R] Reset  [M] Mode  [Q/Esc] Quit",
                 cv::Point(20, WIN_SIZE - 20), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(170, 170, 170), 1);
-}
-
-void rebuildToFrame(const mac::ReplayData &data, std::size_t frame_idx, mac::SlamEngine &engine) {
-    engine.reset();
-    for (std::size_t i = 0; i <= frame_idx && i < data.frames.size(); i++) {
-        engine.processScan(data.frames[i].scan);
-    }
 }
 
 } // namespace
 
 int main() {
-    const std::string csv_path = "./data/log.csv";
-    if (!fs::exists(csv_path)) {
-        std::cerr << "Replay CSV not found: " << csv_path << "\n";
-        return 1;
-    }
+    const std::uint16_t port = slam::UDP_DEFAULT_PORT;
 
-    mac::ReplayData data;
-    try {
-        data = mac::loadReplayCsv(csv_path);
-    } catch (const std::exception &e) {
-        std::cerr << e.what() << "\n";
-        return 1;
-    }
-
-    if (data.frames.empty()) {
-        std::cerr << "No LiDAR scans found in " << csv_path << "\n";
-        return 1;
-    }
-
-    std::cout << "Loaded " << data.frames.size() << " scans, " << data.imu_count << " IMU samples from " << csv_path << "\n";
+    mac::UdpReceiver receiver;
+    receiver.start(port);
+    std::cout << "Listening for UDP sensor packets on 0.0.0.0:" << port << "\n";
 
     mac::SlamEngine engine;
     cv::Mat canvas(WIN_SIZE, WIN_SIZE, CV_8UC3);
 
-    std::size_t frame_idx = 0;
     bool paused = false;
-    bool need_rebuild = true;
+    std::size_t imu_count = 0;
+    std::size_t lidar_points = 0;
+
+    bool has_scan = false;
+    std::uint32_t current_scan_id = 0;
+    slam::ScanRecord current_scan;
+    auto last_lidar_packet = std::chrono::steady_clock::now();
 
     while (true) {
-        if (need_rebuild) {
-            rebuildToFrame(data, frame_idx, engine);
-            need_rebuild = false;
+        std::vector<slam::UdpPacket> packets = receiver.drain();
+        if (!paused) {
+            for (const auto &p : packets) {
+                if (p.sensor_type == slam::UDP_SENSOR_IMU) {
+                    slam::ImuSample s;
+                    s.timestamp_ms = static_cast<long long>(p.timestamp_ms);
+                    s.ax_g = p.ax_g;
+                    s.ay_g = p.ay_g;
+                    s.az_g = p.az_g;
+                    s.gx_dps = p.gx_dps;
+                    s.gy_dps = p.gy_dps;
+                    s.gz_dps = p.gz_dps;
+                    s.temp_c = p.temp_c;
+                    engine.processImu(s);
+                    imu_count++;
+                } else if (p.sensor_type == slam::UDP_SENSOR_LIDAR) {
+                    slam::LidarPoint pt(static_cast<std::size_t>(p.scan_id),
+                                        static_cast<long long>(p.timestamp_ms),
+                                        p.angle_rad, p.dist_m, static_cast<int>(p.quality));
+                    if (!has_scan) {
+                        has_scan = true;
+                        current_scan_id = p.scan_id;
+                        current_scan = slam::ScanRecord{};
+                        current_scan.scan_id = p.scan_id;
+                        current_scan.timestamp_ms = static_cast<long long>(p.timestamp_ms);
+                    }
+
+                    if (p.scan_id != current_scan_id && !current_scan.points.empty()) {
+                        engine.processScan(current_scan);
+                        current_scan = slam::ScanRecord{};
+                        current_scan.scan_id = p.scan_id;
+                        current_scan.timestamp_ms = static_cast<long long>(p.timestamp_ms);
+                        current_scan_id = p.scan_id;
+                    }
+
+                    if (p.timestamp_ms < static_cast<std::uint64_t>(current_scan.timestamp_ms)) {
+                        current_scan.timestamp_ms = static_cast<long long>(p.timestamp_ms);
+                    }
+                    current_scan.points.push_back(pt);
+                    lidar_points++;
+                    last_lidar_packet = std::chrono::steady_clock::now();
+                }
+            }
         }
 
-        render(canvas, data, frame_idx, engine, paused);
+        if (!paused && has_scan && !current_scan.points.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_lidar_packet).count();
+            if (idle_ms > 250) {
+                engine.processScan(current_scan);
+                current_scan = slam::ScanRecord{};
+                has_scan = false;
+            }
+        }
+
+        render(canvas, engine, imu_count, lidar_points, paused);
         cv::imshow("2D LiDAR SLAM", canvas);
 
-        const int delay = paused ? 30 : std::max(1, 1000 / FPS);
-        const int key = cv::waitKey(delay);
-
+        const int key = cv::waitKey(15);
         if (key == 'q' || key == 'Q' || key == 27) {
             break;
         } else if (key == ' ') {
             paused = !paused;
-        } else if (key == 'n' || key == 'N') {
-            paused = true;
-            if (frame_idx + 1 < data.frames.size()) {
-                frame_idx++;
-                need_rebuild = true;
-            }
         } else if (key == 'r' || key == 'R') {
-            frame_idx = 0;
-            need_rebuild = true;
+            engine.reset();
+            imu_count = 0;
+            lidar_points = 0;
+            has_scan = false;
+            current_scan = slam::ScanRecord{};
         } else if (key == 'm' || key == 'M') {
             if (engine.config().mode == mac::IcpMode::ScanToSubmap) {
                 engine.setMode(mac::IcpMode::ScanToScan);
             } else {
                 engine.setMode(mac::IcpMode::ScanToSubmap);
             }
-            need_rebuild = true;
-        } else if (!paused) {
-            if (frame_idx + 1 < data.frames.size()) {
-                frame_idx++;
-                need_rebuild = true;
-            } else {
-                paused = true;
-            }
         }
     }
 
+    receiver.stop();
     return 0;
 }
